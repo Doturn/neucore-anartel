@@ -1,0 +1,14 @@
+#file: noinspection YAMLSchemaValidation
+
+name: AnarTEL
+phpClass: Combustyan\AnarTEL\Plugin
+psr4Prefix: Combustyan\AnarTEL
+psr4Path: backend
+
+redirectRequestNames: []
+
+configurationData: |
+  db_path: /var/www/anartel-data/anartel.sqlite
+  eve_login_name: anartel.director
+  compatibility_date: "2026-11-19"
+  default_recipients: ""

@@ -1,0 +1,20 @@
+{
+    "name": "combustyan/neucore-anartel",
+    "description": "AnarTEL - Temperate Skyhook Anarchy Telemetry & Early Warning EVE Mail Dispatcher for Neucore",
+    "type": "project",
+    "license": "GPL-3.0-or-later",
+    "require": {
+        "php": "^8.1",
+        "ext-pdo": "*",
+        "ext-pdo_sqlite": "*",
+        "ext-json": "*"
+    },
+    "require-dev": {
+        "tkhamez/neucore-plugin": "^6.3"
+    },
+    "autoload": {
+        "psr-4": {
+            "Combustyan\\AnarTEL\\": "backend/"
+        }
+    }
+}

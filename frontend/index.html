@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AnarTEL - Temperate Skyhook Early Warning Monitor</title>
+    <link href="/plugin/theme-dark.css" rel="stylesheet">
+    <link href="/plugin/anartel/styles.css?v=2" rel="stylesheet">
+</head>
+<body>
+    <header class="topbar">
+        <div class="topbar-inner">
+            <div class="brand-group">
+                <span class="brand-badge">ANARTEL</span>
+                <div>
+                    <h1 class="brand-title">Temperate Skyhook Early Warning Monitor</h1>
+                    <div class="brand-sub">Equinox ESI Telemetry &amp; Automated Anarchy Dispatcher</div>
+                </div>
+            </div>
+            <div class="topbar-actions">
+                <nav class="tab-nav" aria-label="AnarTEL Views">
+                    <button type="button" class="tab-btn active" id="tab-btn-monitor">Monitor</button>
+                    <button type="button" class="tab-btn" id="tab-btn-history">Scan History</button>
+                    <button type="button" class="tab-btn" id="btn-open-baselines">Baselines (<span id="nav-baseline-count">0</span>)</button>
+                </nav>
+                <span class="user-pill" id="user-pill">Loading...</span>
+                <a href="/" class="btn btn-outline-secondary btn-sm">Back to Neucore</a>
+            </div>
+        </div>
+    </header>
+
+    <main class="container">
+        <div id="alert-banner" class="alert hidden" role="alert">
+            <span id="alert-text"></span>
+            <button type="button" class="alert-close" id="btn-close-alert" aria-label="Dismiss">&times;</button>
+        </div>
+
+        <div id="unauthorized-panel" class="card card-danger hidden">
+            <div class="card-body">
+                <h2>Access Restricted</h2>
+                <p id="unauthorized-msg">You are not authorized to access AnarTEL, or your Neucore session has expired.</p>
+                <a href="/" class="btn btn-primary">Return to Neucore</a>
+            </div>
+        </div>
+
+        <div id="view-monitor" class="hidden">
+            <!-- Baseline Cache Summary -->
+            <section class="card card-outline-success" id="baseline-summary-card">
+                <div class="card-body flex-between">
+                    <div>
+                        <h2 class="card-heading">
+                            Temperate Planet Baseline Cache:
+                            <span class="badge badge-success" id="baseline-badge">0 Planets Cached</span>
+                        </h2>
+                        <p class="muted small mb-0" id="baseline-desc">
+                            Filtered strictly for Temperate planets (type_id = 11). Baselines lock each planet's true un-siphoned maximum workforce.
+                        </p>
+                    </div>
+                    <div class="btn-row">
+                        <button type="button" class="btn btn-warning" id="btn-manage-baselines">Edit / Import Baselines</button>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Automated Background Scans & Early Warning Alerts -->
+            <section class="card card-outline-success">
+                <div class="card-header flex-between">
+                    <h2 class="card-title">Automated Background Scans &amp; Early Warning Alerts (3x Daily)</h2>
+                    <span class="badge badge-success" id="cron-badge">Scheduled: 02:00, 10:00, 18:00 EVE</span>
+                </div>
+                <div class="card-body">
+                    <p class="muted small">
+                        Cron runs <code>bin/console plugin &lt;id&gt; scan</code> 3 times daily. When Anarchy is detected (<code>anarchy &gt; 0</code>), an EVE Mail listing only the affected skyhooks is sent automatically; otherwise it completes silently.
+                    </p>
+                    <form id="automation-form">
+                        <div class="grid-3">
+                            <div class="form-group">
+                                <label for="auto_sender_id">Scan / Sender Director Character</label>
+                                <select id="auto_sender_id" class="form-control"></select>
+                            </div>
+                            <div class="form-group">
+                                <label for="auto_recipients">Automated EVE Mail Recipients</label>
+                                <input type="text" id="auto_recipients" class="form-control" placeholder="Pilot Name, Alliance-Intel, ml:123456">
+                                <div class="help-text">Comma-separated pilot names, subscribed list names, or <code>ml:ID</code></div>
+                                <div id="auto-ml-pills" class="pill-list"></div>
+                            </div>
+                            <div class="form-group align-end">
+                                <button type="submit" class="btn btn-success" id="btn-save-settings">Save Automation Settings</button>
+                            </div>
+                        </div>
+                        <div class="checkbox-row">
+                            <label class="checkbox-label">
+                                <input type="checkbox" id="auto_mail_enabled" checked>
+                                Automatically dispatch EVE Mail when Anarchy is detected (silent if 0 Anarchy)
+                            </label>
+                            <label class="checkbox-label text-danger">
+                                <input type="checkbox" id="mail_anarchy_only" checked>
+                                EVE Mail only includes Anarchy / Deficit skyhooks (omit healthy/non-anarchy skyhooks)
+                            </label>
+                        </div>
+                    </form>
+                </div>
+            </section>
+
+            <!-- ESI Batch Scan Configuration -->
+            <section class="card card-outline-info">
+                <div class="card-header flex-between">
+                    <h2 class="card-title">ESI Batch Scan Configuration</h2>
+                    <span class="badge badge-info" id="eve-login-badge">EVE Login: anartel.director</span>
+                </div>
+                <div class="card-body">
+                    <form id="scan-form">
+                        <div class="grid-3">
+                            <div class="form-group">
+                                <label for="sender_id">ESI Director / Structure Character</label>
+                                <select id="sender_id" class="form-control" required></select>
+                                <div class="help-text">
+                                    Directors authorize via Neucore Home → Add additional ESI tokens (<span id="eve-login-hint">anartel.director</span>).
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="expected_workforce">Baseline Override (Optional)</label>
+                                <input type="number" id="expected_workforce" class="form-control" min="1" max="200000" placeholder="Auto (uses cached planet max)">
+                                <div class="help-text">Leave blank to compare against each planet's locked baseline</div>
+                            </div>
+                            <div class="form-group align-end">
+                                <button type="submit" class="btn btn-primary btn-block" id="btn-run-scan">
+                                    <span class="spinner hidden" id="scan-spinner"></span>
+                                    <span id="scan-btn-label">Run ESI Temperate Scan</span>
+                                </button>
+                            </div>
+                        </div>
+                    </form>
+                </div>
+            </section>
+
+            <!-- Live ESI Telemetry & Diagnostics -->
+            <section class="card card-outline-secondary hidden" id="diagnostics-card">
+                <div class="card-header flex-between">
+                    <h2 class="card-title">Live ESI Telemetry &amp; Diagnostics</h2>
+                    <span class="badge badge-secondary" id="diag-status-badge">Ready</span>
+                </div>
+                <div class="card-body">
+                    <div class="diag-grid">
+                        <div class="diag-cell">
+                            <span class="diag-label">Director Character</span>
+                            <strong id="diag-char">-</strong>
+                        </div>
+                        <div class="diag-cell">
+                            <span class="diag-label">Corp ID</span>
+                            <strong id="diag-corp">-</strong>
+                        </div>
+                        <div class="diag-cell">
+                            <span class="diag-label">Skyhook Scope</span>
+                            <strong id="diag-scope">-</strong>
+                        </div>
+                        <div class="diag-cell">
+                            <span class="diag-label">Corp Skyhooks</span>
+                            <strong id="diag-total">-</strong>
+                        </div>
+                        <div class="diag-cell">
+                            <span class="diag-label">Temperate Polled</span>
+                            <strong id="diag-polled">-</strong>
+                        </div>
+                        <div class="diag-cell">
+                            <span class="diag-label">Active Anarchy</span>
+                            <strong id="diag-anarchy">-</strong>
+                        </div>
+                    </div>
+                    <div id="diag-errors" class="alert alert-warning hidden"></div>
+                </div>
+            </section>
+
+            <!-- Report Snapshot Content -->
+            <div id="snapshot-section" class="hidden">
+                <div class="snapshot-meta flex-between">
+                    <div class="muted small">
+                        Showing Snapshot <strong id="snapshot-id-label">#-</strong> &bull;
+                        <span id="snapshot-type-label">-</span> &bull;
+                        Scanned <span id="snapshot-time-label">-</span> UTC by <strong id="snapshot-sender-label">-</strong>
+                    </div>
+                    <span class="badge badge-secondary" id="snapshot-mail-status">NOT_DISPATCHED</span>
+                </div>
+
+                <!-- 4 Clickable Stat Filter Cards -->
+                <div class="stat-grid">
+                    <div class="stat-box bg-info active-card" id="card-total" data-filter="total">
+                        <div class="stat-num" id="stat-total">0</div>
+                        <div class="stat-label">Total Temperate Skyhooks</div>
+                        <span class="stat-pill">ALL MONITORED</span>
+                    </div>
+                    <div class="stat-box bg-danger active-card" id="card-anarchy" data-filter="anarchy">
+                        <div class="stat-num" id="stat-anarchy">0</div>
+                        <div class="stat-label">Anarchy / Workforce Deficit</div>
+                        <span class="stat-pill" id="pill-anarchy">CLEAN</span>
+                    </div>
+                    <div class="stat-box bg-warning active-card" id="card-vulnerable" data-filter="vulnerable">
+                        <div class="stat-num" id="stat-vulnerable">0</div>
+                        <div class="stat-label">Vulnerable / Offline</div>
+                        <span class="stat-pill" id="pill-vulnerable">0 DETECTED</span>
+                    </div>
+                    <div class="stat-box bg-success active-card" id="card-optimal" data-filter="optimal">
+                        <div class="stat-num" id="stat-optimal">0</div>
+                        <div class="stat-label">Optimal (Full Workforce)</div>
+                        <span class="stat-pill">OPTIMAL OUTPUT</span>
+                    </div>
+                </div>
+
+                <!-- Quick Filter Presets -->
+                <div class="presets-bar flex-between">
+                    <div class="btn-row">
+                        <span class="muted small">Quick Filters:</span>
+                        <button type="button" class="btn btn-outline-danger btn-sm" id="preset-anarchy-only">Anarchy Only</button>
+                        <button type="button" class="btn btn-outline-warning btn-sm" id="preset-vulnerable-only">Vulnerable Only</button>
+                        <button type="button" class="btn btn-outline-light btn-sm" id="preset-all-alerts">All Alerts</button>
+                        <button type="button" class="btn btn-outline-info btn-sm" id="preset-select-all">Select All</button>
+                    </div>
+                    <span class="muted small">Click any stat card above to toggle table filters.</span>
+                </div>
+
+                <!-- Early Warning Dispatch & Mail Preview Split -->
+                <div class="grid-2">
+                    <section class="card card-outline-danger">
+                        <div class="card-header">
+                            <h2 class="card-title">Early Warning Dispatch Configuration</h2>
+                        </div>
+                        <div class="card-body">
+                            <form id="dispatch-form">
+                                <div class="form-group">
+                                    <label for="recipient_inputs">Recipients (Pilots or Mailing Lists)</label>
+                                    <textarea id="recipient_inputs" class="form-control" rows="3" placeholder="Pilot Name, Alliance-Intel, ml:123456" required></textarea>
+                                    <div class="help-text">Supports pilot names, subscribed mailing list names, or <code>ml:ID</code>.</div>
+                                </div>
+                                <div id="dispatch-ml-pills" class="pill-list"></div>
+                                <div class="form-group">
+                                    <label class="checkbox-label text-danger">
+                                        <input type="checkbox" id="check_anarchy_only" checked>
+                                        Only include Anarchy / Deficit skyhooks in the EVE Mail (omit healthy/non-anarchy)
+                                    </label>
+                                </div>
+                                <button type="submit" class="btn btn-danger btn-lg" id="btn-dispatch">
+                                    Dispatch Early Warning EVE Mail (<span id="dispatch-count">0</span> Flagged)
+                                </button>
+                            </form>
+                        </div>
+                    </section>
+
+                    <section class="card card-outline-info">
+                        <div class="card-header flex-between">
+                            <h2 class="card-title">Early Warning EVE Mail Preview</h2>
+                            <span class="badge badge-info" id="preview-count-badge">0 Flagged Skyhooks</span>
+                        </div>
+                        <div class="card-body">
+                            <div class="mail-preview-box" id="eve-mail-preview-box">No scan loaded yet.</div>
+                        </div>
+                    </section>
+                </div>
+
+                <!-- Monitored Temperate Skyhooks Table -->
+                <section class="card">
+                    <div class="card-header flex-between">
+                        <h2 class="card-title">
+                            Monitored Temperate Planet Skyhooks
+                            <span class="badge badge-info" id="table-count-badge">0 of 0 Showing</span>
+                        </h2>
+                        <div class="search-wrap">
+                            <input type="text" id="skyhook-search" class="form-control form-control-sm" placeholder="Search system, planet, state...">
+                            <button type="button" class="btn btn-outline-secondary btn-sm" id="btn-clear-search">Clear</button>
+                        </div>
+                    </div>
+                    <div class="table-wrap">
+                        <table class="data-table" id="skyhooks-table">
+                            <thead>
+                                <tr>
+                                    <th class="sortable" data-col="index">#</th>
+                                    <th class="sortable" data-col="security">Sec</th>
+                                    <th class="sortable" data-col="solar_system">System</th>
+                                    <th class="sortable" data-col="name">Planet / Skyhook</th>
+                                    <th class="sortable" data-col="state">State</th>
+                                    <th class="sortable" data-col="actual_workforce">Workforce (Actual / Expected)</th>
+                                    <th class="sortable" data-col="theft">Status / Diagnosis</th>
+                                    <th>Dotlan</th>
+                                </tr>
+                            </thead>
+                            <tbody id="skyhooks-tbody"></tbody>
+                        </table>
+                    </div>
+                </section>
+            </div>
+
+            <div id="empty-state" class="card hidden">
+                <div class="card-body text-center">
+                    <h3>No Temperate Skyhook Scans Recorded Yet</h3>
+                    <p class="muted">Select an authorized Director character above and click <strong>Run ESI Temperate Scan</strong> (or import your existing SeAT baselines first).</p>
+                </div>
+            </div>
+        </div>
+
+        <!-- Scan History View -->
+        <div id="view-history" class="hidden">
+            <section class="card">
+                <div class="card-header flex-between">
+                    <h2 class="card-title">Scan &amp; Alert Dispatch History</h2>
+                    <span class="muted small">Click View Snapshot to inspect any past scan</span>
+                </div>
+                <div class="table-wrap">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>ID</th>
+                                <th>Timestamp (UTC)</th>
+                                <th>Type</th>
+                                <th>Triggered By</th>
+                                <th>Director</th>
+                                <th>Total</th>
+                                <th>Anarchy</th>
+                                <th>Vulnerable</th>
+                                <th>Mail Status</th>
+                                <th>Action</th>
+                            </tr>
+                        </thead>
+                        <tbody id="history-tbody"></tbody>
+                    </table>
+                </div>
+            </section>
+        </div>
+    </main>
+
+    <!-- Baselines Edit & SeAT Import Modal -->
+    <div id="baselines-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="baselines-modal-title">
+        <div class="modal-dialog">
+            <div class="modal-header flex-between">
+                <h2 id="baselines-modal-title">Temperate Planet Baselines (Max Workforce)</h2>
+                <button type="button" class="alert-close" id="btn-close-baselines" aria-label="Close">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="import-box">
+                    <h3>Import Exported SeAT Baselines (JSON)</h3>
+                    <p class="muted small">
+                        Paste a JSON array exported from SeAT's <code>anartel_temperate_baselines</code> table (or upload a <code>.json</code> file) to pre-load your exact un-siphoned maximums.
+                    </p>
+                    <div class="import-controls">
+                        <input type="file" id="baseline-file-input" accept=".json,application/json">
+                        <button type="button" class="btn btn-warning btn-sm" id="btn-import-baselines">Import JSON Baselines</button>
+                    </div>
+                    <textarea id="baseline-json-input" class="form-control" rows="4" placeholder='[{"planet_id": 40001234, "solar_system": "JV1V-O", "planet_name": "JV1V-O III", "expected_workforce": 9020}]'></textarea>
+                </div>
+
+                <div class="table-wrap modal-table-wrap">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>System</th>
+                                <th>Planet / Skyhook</th>
+                                <th>Planet ID</th>
+                                <th>Last Live</th>
+                                <th>Locked Max Workforce</th>
+                                <th>Save</th>
+                            </tr>
+                        </thead>
+                        <tbody id="baselines-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="/plugin/anartel/app.js?v=2"></script>
+</body>
+</html>
