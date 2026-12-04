@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Combustyan\AnarTEL\Services;
 
-use Combustyan\AnarTEL\Database\SqliteStorage;
+use Combustyan\AnarTEL\Database\PdoStorage;
 use Neucore\Plugin\Core\DataInterface;
 use Neucore\Plugin\Core\EsiClientInterface;
 use Neucore\Plugin\Core\Exception as CoreException;
@@ -17,7 +17,7 @@ use Psr\Log\LoggerInterface;
 class TemperateSkyhookMonitor
 {
     public function __construct(
-        private readonly SqliteStorage $storage,
+        private readonly PdoStorage $storage,
         private readonly DataInterface $data,
         private readonly EsiClientInterface $esiClient,
         private readonly LoggerInterface $logger,
@@ -211,6 +211,7 @@ class TemperateSkyhookMonitor
 
         $liveMap = $this->fetchLiveSkyhooksMap($corporationId, $characterId, $diagnostics);
         $skyhooks = [];
+        $fromCache = false;
 
         if (!empty($liveMap)) {
             foreach ($liveMap as $liveId => $live) {
@@ -315,6 +316,7 @@ class TemperateSkyhookMonitor
                 }
             }
         } elseif (!empty($baselines)) {
+            $fromCache = true;
             $diagnostics['errors'][] = 'Live ESI returned no skyhooks; showing cached baselines as fallback.';
             foreach ($baselines as $base) {
                 $expectedWorkforce = ($customExpected !== null && $customExpected > 0)
@@ -376,6 +378,7 @@ class TemperateSkyhookMonitor
 
         return [
             'success'        => true,
+            'from_cache'     => $fromCache,
             'corporation_id' => $corporationId,
             'sender_name'    => $diagnostics['character_name'],
             'skyhooks'       => $skyhooks,
@@ -395,8 +398,9 @@ class TemperateSkyhookMonitor
         $map = [];
 
         try {
+            $basePath = "/corporations/{$corporationId}/structures/skyhooks";
             $listResp = $this->esiClient->request(
-                "/corporations/{$corporationId}/structures/skyhooks",
+                $basePath,
                 'GET',
                 null,
                 $characterId,
@@ -409,14 +413,71 @@ class TemperateSkyhookMonitor
             $diagnostics['structures_status'] = $status;
 
             if ($status !== 200) {
-                $diagnostics['errors'][] = "ESI /corporations/{$corporationId}/structures/skyhooks returned HTTP {$status}: " . trim((string) $listResp->getBody());
+                $diagnostics['errors'][] = "ESI {$basePath} returned HTTP {$status}: " . trim((string) $listResp->getBody());
                 return [];
             }
 
             $payload = json_decode((string) $listResp->getBody(), true);
-            $skyhooksList = is_array($payload['skyhooks'] ?? null)
-                ? $payload['skyhooks']
-                : (is_array($payload) ? $payload : []);
+            $skyhooksList = $this->extractSkyhookItems($payload);
+
+            // Handle X-Pages pagination if present
+            $totalPages = (int) $listResp->getHeaderLine('X-Pages');
+            if ($totalPages > 1) {
+                $maxPages = min($totalPages, 50);
+                for ($page = 2; $page <= $maxPages; $page++) {
+                    $pageResp = $this->esiClient->request(
+                        "{$basePath}?page={$page}",
+                        'GET',
+                        null,
+                        $characterId,
+                        $this->eveLoginName,
+                        false,
+                        $this->compatibilityDate,
+                    );
+                    if ($pageResp->getStatusCode() !== 200) {
+                        $diagnostics['errors'][] = "ESI {$basePath}?page={$page} returned HTTP " . $pageResp->getStatusCode();
+                        break;
+                    }
+                    $pagePayload = json_decode((string) $pageResp->getBody(), true);
+                    $pageItems = $this->extractSkyhookItems($pagePayload);
+                    if (empty($pageItems)) {
+                        break;
+                    }
+                    $skyhooksList = array_merge($skyhooksList, $pageItems);
+                }
+            } else {
+                // Handle cursor-based pagination (after / next token) if present in Equinox payload
+                $seenCursors = [];
+                $cursor = $this->extractNextCursor($payload);
+                $pageGuard = 0;
+                while ($cursor !== null && !isset($seenCursors[$cursor]) && $pageGuard < 50) {
+                    $seenCursors[$cursor] = true;
+                    $pageGuard++;
+                    $nextPath = str_starts_with($cursor, '/')
+                        ? $cursor
+                        : "{$basePath}?after=" . rawurlencode($cursor);
+                    $pageResp = $this->esiClient->request(
+                        $nextPath,
+                        'GET',
+                        null,
+                        $characterId,
+                        $this->eveLoginName,
+                        false,
+                        $this->compatibilityDate,
+                    );
+                    if ($pageResp->getStatusCode() !== 200) {
+                        $diagnostics['errors'][] = "ESI {$nextPath} returned HTTP " . $pageResp->getStatusCode();
+                        break;
+                    }
+                    $pagePayload = json_decode((string) $pageResp->getBody(), true);
+                    $pageItems = $this->extractSkyhookItems($pagePayload);
+                    if (empty($pageItems)) {
+                        break;
+                    }
+                    $skyhooksList = array_merge($skyhooksList, $pageItems);
+                    $cursor = $this->extractNextCursor($pagePayload);
+                }
+            }
 
             $diagnostics['structures_count'] = count($skyhooksList);
 
@@ -610,6 +671,47 @@ class TemperateSkyhookMonitor
     }
 
     /**
+     * @return array<int, array<string, mixed>>
+     */
+    private function extractSkyhookItems(mixed $payload): array
+    {
+        if (!is_array($payload)) {
+            return [];
+        }
+        if (is_array($payload['skyhooks'] ?? null)) {
+            return $payload['skyhooks'];
+        }
+        if (array_is_list($payload)) {
+            return $payload;
+        }
+        return [];
+    }
+
+    private function extractNextCursor(mixed $payload): ?string
+    {
+        if (!is_array($payload)) {
+            return null;
+        }
+        $candidates = [
+            $payload['cursor']['after'] ?? null,
+            $payload['pagination']['after'] ?? null,
+            $payload['next_cursor'] ?? null,
+            $payload['after'] ?? null,
+            $payload['next'] ?? null,
+        ];
+        foreach ($candidates as $candidate) {
+            if (is_string($candidate) && trim($candidate) !== '') {
+                $val = trim($candidate);
+                if (str_starts_with($val, 'https://esi.evetech.net/')) {
+                    $val = substr($val, strlen('https://esi.evetech.net'));
+                }
+                return $val;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Fetch public ESI JSON endpoints concurrently in bounded batches.
      *
      * @param array<int, string> $urlsById
@@ -621,14 +723,28 @@ class TemperateSkyhookMonitor
         foreach (array_chunk($urlsById, $batchSize, true) as $chunk) {
             $mh = curl_multi_init();
             $handles = [];
+            $errorRemainById = [];
+
             foreach ($chunk as $id => $url) {
+                $errorRemainById[$id] = null;
                 $ch = curl_init($url);
                 curl_setopt_array($ch, [
                     CURLOPT_RETURNTRANSFER => true,
                     CURLOPT_TIMEOUT        => 10,
                     CURLOPT_CONNECTTIMEOUT => 5,
-                    CURLOPT_USERAGENT      => 'Neucore-AnarTEL/1.0',
+                    CURLOPT_USERAGENT      => 'Neucore-AnarTEL/1.1 (+https://github.com/Doturn/neucore-anartel)',
                     CURLOPT_HTTPHEADER     => ['Accept: application/json'],
+                    CURLOPT_HEADERFUNCTION => static function ($curl, string $headerLine) use (&$errorRemainById, $id): int {
+                        $len = strlen($headerLine);
+                        $parts = explode(':', $headerLine, 2);
+                        if (count($parts) === 2 && strcasecmp(trim($parts[0]), 'X-ESI-Error-Limit-Remain') === 0) {
+                            $val = trim($parts[1]);
+                            if (is_numeric($val)) {
+                                $errorRemainById[$id] = (int) $val;
+                            }
+                        }
+                        return $len;
+                    },
                 ]);
                 curl_multi_add_handle($mh, $ch);
                 $handles[$id] = $ch;
@@ -641,9 +757,18 @@ class TemperateSkyhookMonitor
                 }
             } while ($active && $status === CURLM_OK);
 
+            $abortRemaining = false;
             foreach ($handles as $id => $ch) {
                 $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
                 $body = curl_multi_getcontent($ch);
+                if ($code === 420) {
+                    $abortRemaining = true;
+                    $this->logger->warning('[AnarTEL] ESI HTTP 420 error limit reached during planet cache warm; aborting remaining batches.');
+                } elseif ($errorRemainById[$id] !== null && $errorRemainById[$id] < 20) {
+                    $abortRemaining = true;
+                    $this->logger->warning("[AnarTEL] ESI error limit remaining dropped to {$errorRemainById[$id]}; aborting remaining batches.");
+                }
+
                 if ($code === 200 && is_string($body) && $body !== '') {
                     $results[$id] = $body;
                 }
@@ -651,6 +776,10 @@ class TemperateSkyhookMonitor
                 curl_close($ch);
             }
             curl_multi_close($mh);
+
+            if ($abortRemaining) {
+                break;
+            }
         }
 
         return $results;

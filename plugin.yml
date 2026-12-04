@@ -8,6 +8,9 @@ psr4Path: backend
 redirectRequestNames: []
 
 configurationData: |
+  db_dsn: ""
+  db_user: ""
+  db_password: ""
   db_path: /var/www/anartel-data/anartel.sqlite
   eve_login_name: anartel.director
   compatibility_date: "2026-11-19"

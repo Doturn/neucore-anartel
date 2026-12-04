@@ -260,10 +260,7 @@
         const tbody = el('skyhooks-tbody');
         tbody.innerHTML = '';
 
-        let flaggedVisible = 0;
         rows.forEach((sh, idx) => {
-            if (sh.is_anarchy || sh.is_vulnerable) flaggedVisible++;
-
             const tr = document.createElement('tr');
             const secBadge = sh.security <= 0 ? 'badge-danger' : 'badge-warning';
             let stateBadge = '<span class="badge badge-success">ONLINE</span>';
@@ -570,12 +567,25 @@
             }
         });
 
+        el('sender_id').addEventListener('change', async () => {
+            const charId = el('sender_id').value;
+            if (!charId) return;
+            try {
+                const data = await apiGet('state', { character_id: charId });
+                state.mailingLists = data.mailingLists || [];
+                renderMailingListPills('dispatch-ml-pills', 'recipient_inputs');
+                renderMailingListPills('auto-ml-pills', 'auto_recipients');
+            } catch (err) {
+                showAlert(err.message, 'danger');
+            }
+        });
+
         el('scan-form').addEventListener('submit', async (evt) => {
             evt.preventDefault();
             const btn = el('btn-run-scan');
             btn.disabled = true;
             el('scan-spinner').classList.remove('hidden');
-            el('scan-btn-label').textContent = 'Polling CCP ESI...';
+            el('scan-btn-label').textContent = 'Queueing scan...';
             try {
                 const data = await apiGet('scan', {
                     sender_id: el('sender_id').value,
@@ -583,21 +593,30 @@
                 }, true);
 
                 if (data.async) {
-                    el('scan-btn-label').textContent = 'Scanning Skyhooks (background)...';
+                    const initialStatus = data.status?.status;
+                    el('scan-btn-label').textContent = initialStatus === 'running'
+                        ? 'Scanning Skyhooks...'
+                        : 'Scan queued (waiting for worker)...';
+
                     let finishedStatus = null;
-                    for (let attempt = 0; attempt < 90; attempt++) {
+                    for (let attempt = 0; attempt < 120; attempt++) {
                         await new Promise((r) => setTimeout(r, 2000));
                         const st = await apiGet('scan-status', {}, true);
-                        if (st.status && !st.status.running) {
-                            finishedStatus = st.status;
+                        const job = st.status || {};
+                        if (job.status === 'queued') {
+                            el('scan-btn-label').textContent = 'Scan queued (waiting for worker)...';
+                        } else if (job.status === 'running') {
+                            el('scan-btn-label').textContent = 'Scanning Skyhooks...';
+                        } else if (job.status === 'completed' || job.status === 'failed' || !job.running) {
+                            finishedStatus = job;
                             break;
                         }
                     }
                     if (!finishedStatus) {
-                        throw new Error('Scan timed out after 3 minutes.');
+                        throw new Error('Scan timed out after 4 minutes. Ensure the process-queue cron worker is running.');
                     }
-                    if (finishedStatus.error) {
-                        throw new Error(finishedStatus.error);
+                    if (finishedStatus.status === 'failed' || finishedStatus.error) {
+                        throw new Error(finishedStatus.error || 'Scan failed.');
                     }
                     const refreshed = await apiGet('state', { character_id: el('sender_id').value });
                     state.mailingLists = refreshed.mailingLists || state.mailingLists;

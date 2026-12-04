@@ -5,9 +5,15 @@
     "license": "GPL-3.0-or-later",
     "require": {
         "php": "^8.1",
+        "ext-curl": "*",
+        "ext-json": "*",
         "ext-pdo": "*",
         "ext-pdo_sqlite": "*",
-        "ext-json": "*"
+        "enqueue/dbal": "^0.10",
+        "doctrine/dbal": "^3.2 || ^4.0"
+    },
+    "suggest": {
+        "ext-pdo_mysql": "Recommended for MariaDB/MySQL alliance production deployments"
     },
     "require-dev": {
         "tkhamez/neucore-plugin": "^6.3"

@@ -4,8 +4,9 @@ declare(strict_types=1);
 
 namespace Combustyan\AnarTEL;
 
-use Combustyan\AnarTEL\Database\SqliteStorage;
+use Combustyan\AnarTEL\Database\PdoStorage;
 use Combustyan\AnarTEL\Services\EsiMailService;
+use Combustyan\AnarTEL\Services\ScanQueueService;
 use Combustyan\AnarTEL\Services\TemperateSkyhookMonitor;
 use Neucore\Plugin\Core\FactoryInterface;
 use Neucore\Plugin\Core\OutputInterface;
@@ -18,9 +19,21 @@ use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Log\LoggerInterface;
 
+$anartelAutoload = __DIR__ . '/../vendor/autoload.php';
+if (is_file($anartelAutoload)) {
+    $anartelLoader = require $anartelAutoload;
+    if (is_object($anartelLoader) && method_exists($anartelLoader, 'unregister') && method_exists($anartelLoader, 'register')) {
+        // Register after Neucore's autoloader so shared core dependencies
+        // (such as doctrine/dbal) never split across versions.
+        $anartelLoader->unregister();
+        $anartelLoader->register(false);
+    }
+}
+
 class Plugin implements GeneralInterface
 {
-    private SqliteStorage $storage;
+    private PdoStorage $storage;
+    private ScanQueueService $scanQueue;
     private TemperateSkyhookMonitor $monitor;
     private EsiMailService $mailService;
 
@@ -34,11 +47,16 @@ class Plugin implements GeneralInterface
     ) {
         $this->pluginConfig = $this->parseConfigurationData($this->configuration->configurationData);
 
-        $dbPath = (string) ($this->pluginConfig['db_path'] ?? '/var/www/anartel-data/anartel.sqlite');
-        $eveLoginName = (string) ($this->pluginConfig['eve_login_name'] ?? 'anartel.director');
-        $compatibilityDate = (string) ($this->pluginConfig['compatibility_date'] ?? '2026-11-19');
+        $dbDsn = $this->resolveConfigValue('db_dsn', 'ANARTEL_DB_DSN');
+        $dbUser = $this->resolveConfigValue('db_user', 'ANARTEL_DB_USER');
+        $dbPassword = $this->resolveConfigValue('db_password', 'ANARTEL_DB_PASSWORD');
+        $dbPath = $this->resolveConfigValue('db_path', 'ANARTEL_DB_PATH', '/var/www/anartel-data/anartel.sqlite');
 
-        $this->storage = new SqliteStorage($dbPath);
+        $eveLoginName = $this->resolveConfigValue('eve_login_name', '', 'anartel.director');
+        $compatibilityDate = $this->resolveConfigValue('compatibility_date', '', '2026-11-19');
+
+        $this->storage = new PdoStorage($dbPath, $dbDsn, $dbUser, $dbPassword);
+        $this->scanQueue = new ScanQueueService($dbPath, $dbDsn, $dbUser, $dbPassword);
         $this->monitor = new TemperateSkyhookMonitor(
             $this->storage,
             $this->factory->getData(),
@@ -104,13 +122,7 @@ class Plugin implements GeneralInterface
             if (!$report) {
                 return $this->jsonResponse($response, ['success' => false, 'error' => 'Report not found.'], 404);
             }
-            $stats = [
-                'total'      => $report['total_skyhooks'],
-                'anarchy'    => $report['anarchy_count'],
-                'vulnerable' => $report['vulnerable_count'],
-                'optimal'    => max(0, $report['total_skyhooks'] - $report['vulnerable_count']),
-                'theft'      => $report['theft_count'],
-            ];
+            $stats = $this->buildStatsFromReport($report);
             $mailPreview = $this->mailService->formatEarlyWarningMailBody(
                 $report['skyhooks'],
                 $stats,
@@ -137,7 +149,7 @@ class Plugin implements GeneralInterface
         if ($name === 'scan-status') {
             return $this->jsonResponse($response, [
                 'success' => true,
-                'status'  => $this->storage->getScanJobStatus(),
+                'status'  => $this->storage->getLatestScanJobStatus(),
             ]);
         }
 
@@ -180,36 +192,290 @@ class Plugin implements GeneralInterface
             return;
         }
 
+        if ($subcommand === 'worker') {
+            $this->runQueueWorker($output);
+            return;
+        }
+
         if ($subcommand === 'scan') {
-            $defaultRecipients = (string) ($this->pluginConfig['default_recipients'] ?? '');
-            $settings = $this->storage->getAutomationSettings($defaultRecipients);
-            $directors = $this->monitor->getDirectorCharacters();
-
-            $senderId = $settings['character_id'];
-            if ($senderId <= 0 && !empty($directors)) {
-                $senderId = (int) $directors[0]['id'];
-            }
-
+            $senderId = $this->resolveScheduledSenderId();
             if ($senderId <= 0) {
                 $output->writeLine('No valid Director character found for EVE Login: ' . ($this->pluginConfig['eve_login_name'] ?? 'anartel.director'));
                 return;
             }
 
-            $scan = $this->monitor->scanTemperateSkyhooks($senderId);
-            if (empty($scan['success'])) {
-                $output->writeLine('Scan failed: ' . ($scan['error'] ?? 'Unknown error'));
+            $sync = array_key_exists('sync', $options);
+            if ($sync) {
+                $job = $this->storage->acquireScheduledScanJob($senderId);
+                if ($job === null) {
+                    $output->writeLine('Scheduled scan skipped: another scan job is already queued or running.');
+                    return;
+                }
+
+                $jobId = (int) $job['id'];
+                try {
+                    $result = $this->executeScheduledScanJob($senderId);
+                    $this->storage->completeScanJob($jobId, $result['report_id']);
+                    $output->writeLine(sprintf(
+                        'Scan #%d complete: total=%d, anarchy=%d, vulnerable=%d, mail=%s',
+                        $result['report_id'],
+                        $result['total'],
+                        $result['anarchy'],
+                        $result['vulnerable'],
+                        $result['mail_status'],
+                    ));
+                } catch (\Throwable $e) {
+                    $this->storage->failScanJob($jobId, $e->getMessage());
+                    $output->writeLine('Scheduled scan failed: ' . $e->getMessage());
+                }
                 return;
             }
 
-            $stats = $scan['stats'];
-            $skyhooks = $scan['skyhooks'];
-            $senderName = (string) ($scan['sender_name'] ?? ('Character #' . $senderId));
+            $created = false;
+            $job = $this->storage->enqueueScheduledScanJob($senderId, 600, $created);
+            if (!$created) {
+                $output->writeLine('Scheduled scan already queued (job #' . ($job['id'] ?? '?') . ').');
+                return;
+            }
 
-            $mailDispatched = false;
-            $mailStatus = 'SKIPPED_OPTIMAL';
-            $mailResponse = '0 Anarchy detected; silent completion.';
-            $resolvedRecipients = [];
+            $jobId = (int) $job['id'];
+            try {
+                $this->scanQueue->enqueueScan([
+                    'type'              => 'scheduled',
+                    'sender_id'         => $senderId,
+                    'player_id'         => 0,
+                    'expected_override' => null,
+                    'job_id'            => $jobId,
+                ]);
+                $output->writeLine("Enqueued scheduled scan job #{$jobId} onto queue \"" . ScanQueueService::QUEUE_NAME . '".');
+            } catch (\Throwable $e) {
+                $this->storage->failScanJob($jobId, 'Failed to enqueue scheduled scan: ' . $e->getMessage());
+                $output->writeLine('Failed to enqueue scheduled scan: ' . $e->getMessage());
+            }
+            return;
+        }
 
+        $output->writeLine("Unknown subcommand '{$subcommand}'. Supported: worker, scan, import-baselines");
+    }
+
+    private function runQueueWorker(OutputInterface $output): void
+    {
+        $shouldStop = false;
+        if (function_exists('pcntl_async_signals') && function_exists('pcntl_signal')) {
+            pcntl_async_signals(true);
+            $stopHandler = static function () use (&$shouldStop): void {
+                $shouldStop = true;
+            };
+            pcntl_signal(SIGTERM, $stopHandler);
+            pcntl_signal(SIGINT, $stopHandler);
+        }
+
+        $output->writeLine('AnarTEL worker listening on queue "' . ScanQueueService::QUEUE_NAME . '"...');
+        $consumer = null;
+
+        while (!$shouldStop) {
+            $message = null;
+            try {
+                if ($consumer === null) {
+                    $consumer = $this->scanQueue->createConsumer();
+                }
+                $message = $consumer->receive(5000);
+            } catch (\Throwable $e) {
+                $output->writeLine('Worker queue transport error: ' . $e->getMessage() . ' (reconnecting...)');
+                $consumer = null;
+                $this->scanQueue->reset();
+                for ($i = 0; $i < 4 && !$shouldStop; $i++) {
+                    usleep(500000);
+                }
+                continue;
+            }
+
+            if ($message === null) {
+                continue;
+            }
+
+            $jobId = 0;
+            try {
+                $payload = json_decode($message->getBody(), true, 512, JSON_THROW_ON_ERROR);
+                if (!is_array($payload)) {
+                    throw new \RuntimeException('Invalid queue message payload: expected JSON object.');
+                }
+
+                $type = (string) ($payload['type'] ?? 'manual');
+                $senderId = (int) ($payload['sender_id'] ?? 0);
+                $playerId = (int) ($payload['player_id'] ?? 0);
+                $expectedOverride = isset($payload['expected_override']) && (int) $payload['expected_override'] > 0
+                    ? (int) $payload['expected_override']
+                    : null;
+                $jobId = (int) ($payload['job_id'] ?? 0);
+
+                if (!in_array($type, ['manual', 'scheduled'], true)) {
+                    throw new \RuntimeException("Unsupported scan job type: {$type}");
+                }
+
+                // Refresh PDO connection after long idle intervals in persistent worker mode.
+                $this->storage->reconnect();
+
+                if ($jobId > 0) {
+                    $this->storage->startScanJob($jobId);
+                } elseif ($type === 'scheduled') {
+                    if ($senderId <= 0) {
+                        throw new \RuntimeException('Invalid sender character ID for scheduled scan.');
+                    }
+                    $job = $this->storage->acquireScheduledScanJob($senderId);
+                    $jobId = $job !== null ? (int) $job['id'] : 0;
+                } else {
+                    if ($senderId <= 0) {
+                        throw new \RuntimeException('Invalid sender character ID.');
+                    }
+                    $created = false;
+                    $job = $this->storage->enqueueScanJob($senderId, $playerId, $expectedOverride, 600, $created);
+                    $jobId = (int) ($job['id'] ?? 0);
+                    if ($jobId > 0) {
+                        $this->storage->startScanJob($jobId);
+                    }
+                }
+
+                if ($type === 'scheduled') {
+                    $result = $this->executeScheduledScanJob($senderId);
+                    if ($jobId > 0) {
+                        $this->storage->completeScanJob($jobId, $result['report_id']);
+                    }
+                    $output->writeLine(sprintf(
+                        'Scheduled scan #%d complete: total=%d, anarchy=%d, vulnerable=%d, mail=%s',
+                        $result['report_id'],
+                        $result['total'],
+                        $result['anarchy'],
+                        $result['vulnerable'],
+                        $result['mail_status'],
+                    ));
+                } else {
+                    $reportId = $this->executeManualScanJob($senderId, $playerId, $expectedOverride);
+                    if ($jobId > 0) {
+                        $this->storage->completeScanJob($jobId, $reportId);
+                    }
+                    $output->writeLine("Queued scan #{$reportId} complete" . ($jobId > 0 ? " (job #{$jobId})." : '.'));
+                }
+
+                $consumer->acknowledge($message);
+            } catch (\Throwable $e) {
+                if ($jobId > 0) {
+                    try {
+                        $this->storage->reconnect();
+                        $this->storage->failScanJob($jobId, $e->getMessage());
+                    } catch (\Throwable) {
+                        // Best-effort status update on failure.
+                    }
+                }
+
+                try {
+                    $consumer?->reject($message, false);
+                } catch (\Throwable) {
+                    $consumer = null;
+                    $this->scanQueue->reset();
+                }
+
+                $output->writeLine(($jobId > 0 ? "Scan job #{$jobId} failed: " : 'Scan job failed: ') . $e->getMessage());
+            }
+        }
+
+        $this->scanQueue->reset();
+        $output->writeLine('AnarTEL worker shutting down cleanly.');
+    }
+
+    private function resolveScheduledSenderId(): int
+    {
+        $defaultRecipients = (string) ($this->pluginConfig['default_recipients'] ?? '');
+        $settings = $this->storage->getAutomationSettings($defaultRecipients);
+        $directors = $this->monitor->getDirectorCharacters();
+
+        $senderId = $settings['character_id'];
+        if ($senderId <= 0 && !empty($directors)) {
+            $senderId = (int) $directors[0]['id'];
+        }
+
+        return $senderId;
+    }
+
+    private function executeManualScanJob(int $senderId, int $playerId, ?int $expectedOverride): int
+    {
+        if ($senderId <= 0) {
+            throw new \RuntimeException('Invalid sender character ID.');
+        }
+
+        $allowedDirectors = array_column($this->monitor->getDirectorCharacters(), 'id');
+        if (!in_array($senderId, $allowedDirectors, true)) {
+            throw new \RuntimeException('Selected character is not authorized under the Director EVE login.');
+        }
+
+        $playerName = $playerId > 0
+            ? ($this->factory->getAccount()->getAccount($playerId)?->playerName ?? 'Web User')
+            : 'Web User';
+
+        $scan = $this->monitor->scanTemperateSkyhooks($senderId, $expectedOverride);
+        if (empty($scan['success'])) {
+            throw new \RuntimeException((string) ($scan['error'] ?? 'ESI scan failed.'));
+        }
+
+        $stats = $scan['stats'];
+        $skyhooks = $scan['skyhooks'];
+        $senderName = (string) ($scan['sender_name'] ?? ('Character #' . $senderId));
+
+        return $this->storage->createReport([
+            'triggered_by_player_id' => $playerId,
+            'triggered_by_name'      => $playerName,
+            'report_type'            => 'ESI_TEMPERATE',
+            'corporation_id'         => $scan['corporation_id'] ?? null,
+            'sender_character_id'    => $senderId,
+            'sender_character_name'  => $senderName,
+            'pilot_recipients'       => '',
+            'resolved_recipients'    => [],
+            'total_skyhooks'         => $stats['total'],
+            'vulnerable_count'       => $stats['vulnerable'],
+            'anarchy_count'          => $stats['anarchy'],
+            'theft_count'            => $stats['theft'],
+            'mail_dispatched'        => false,
+            'mail_status'            => 'NOT_DISPATCHED',
+            'mail_response'          => null,
+            'diagnostics'            => $scan['diagnostics'] ?? [],
+        ], $skyhooks);
+    }
+
+    /**
+     * @return array{report_id: int, total: int, anarchy: int, vulnerable: int, mail_status: string}
+     */
+    private function executeScheduledScanJob(int $senderId): array
+    {
+        if ($senderId <= 0) {
+            throw new \RuntimeException('Invalid sender character ID.');
+        }
+
+        $allowedDirectors = array_column($this->monitor->getDirectorCharacters(), 'id');
+        if (!in_array($senderId, $allowedDirectors, true)) {
+            throw new \RuntimeException('Selected character is not authorized under the Director EVE login.');
+        }
+
+        $defaultRecipients = (string) ($this->pluginConfig['default_recipients'] ?? '');
+        $settings = $this->storage->getAutomationSettings($defaultRecipients);
+
+        $scan = $this->monitor->scanTemperateSkyhooks($senderId);
+        if (empty($scan['success'])) {
+            throw new \RuntimeException((string) ($scan['error'] ?? 'Unknown error'));
+        }
+
+        $stats = $scan['stats'];
+        $skyhooks = $scan['skyhooks'];
+        $senderName = (string) ($scan['sender_name'] ?? ('Character #' . $senderId));
+
+        $mailDispatched = false;
+        $mailStatus = 'SKIPPED_OPTIMAL';
+        $mailResponse = '0 Anarchy detected; silent completion.';
+        $resolvedRecipients = [];
+
+        if (!empty($scan['from_cache'])) {
+            $mailStatus = 'SKIPPED_STALE_CACHE';
+            $mailResponse = 'Live ESI returned no skyhooks; skipped automated mail on stale cache fallback.';
+        } else {
             $shouldMail = $settings['auto_mail_enabled']
                 && trim($settings['recipients']) !== ''
                 && (!$settings['mail_anarchy_only'] || $stats['anarchy'] > 0);
@@ -241,93 +507,34 @@ class Plugin implements GeneralInterface
                 $mailStatus = 'AUTO_MAIL_DISABLED';
                 $mailResponse = 'Automated mailing is disabled.';
             }
-
-            $reportId = $this->storage->createReport([
-                'triggered_by_player_id' => 0,
-                'triggered_by_name'      => 'CLI Cron',
-                'report_type'            => 'ESI_TEMPERATE_AUTO',
-                'corporation_id'         => $scan['corporation_id'] ?? null,
-                'sender_character_id'    => $senderId,
-                'sender_character_name'  => $senderName,
-                'pilot_recipients'       => $settings['recipients'],
-                'resolved_recipients'    => $resolvedRecipients,
-                'total_skyhooks'         => $stats['total'],
-                'vulnerable_count'       => $stats['vulnerable'],
-                'anarchy_count'          => $stats['anarchy'],
-                'theft_count'            => $stats['theft'],
-                'mail_dispatched'        => $mailDispatched,
-                'mail_status'            => $mailStatus,
-                'mail_response'          => $mailResponse,
-                'diagnostics'            => $scan['diagnostics'] ?? [],
-            ], $skyhooks);
-
-            $output->writeLine("Scan #{$reportId} complete: total={$stats['total']}, anarchy={$stats['anarchy']}, vulnerable={$stats['vulnerable']}, mail={$mailStatus}");
-            return;
         }
 
-        if ($subcommand === 'scan-once') {
-            $senderId = (int) ($options['sender'] ?? 0);
-            $expectedOverride = isset($options['expected']) && (int) $options['expected'] > 0
-                ? (int) $options['expected']
-                : null;
-            $playerId = (int) ($options['player'] ?? 0);
-            $playerName = $playerId > 0
-                ? ($this->factory->getAccount()->getAccount($playerId)?->playerName ?? 'Web User')
-                : 'Web User';
+        $reportId = $this->storage->createReport([
+            'triggered_by_player_id' => 0,
+            'triggered_by_name'      => 'CLI Cron',
+            'report_type'            => 'ESI_TEMPERATE_AUTO',
+            'corporation_id'         => $scan['corporation_id'] ?? null,
+            'sender_character_id'    => $senderId,
+            'sender_character_name'  => $senderName,
+            'pilot_recipients'       => $settings['recipients'],
+            'resolved_recipients'    => $resolvedRecipients,
+            'total_skyhooks'         => $stats['total'],
+            'vulnerable_count'       => $stats['vulnerable'],
+            'anarchy_count'          => $stats['anarchy'],
+            'theft_count'            => $stats['theft'],
+            'mail_dispatched'        => $mailDispatched,
+            'mail_status'            => $mailStatus,
+            'mail_response'          => $mailResponse,
+            'diagnostics'            => $scan['diagnostics'] ?? [],
+        ], $skyhooks);
 
-            try {
-                if ($senderId <= 0) {
-                    throw new \RuntimeException('Invalid sender character ID.');
-                }
-
-                $scan = $this->monitor->scanTemperateSkyhooks($senderId, $expectedOverride);
-                if (empty($scan['success'])) {
-                    throw new \RuntimeException((string) ($scan['error'] ?? 'ESI scan failed.'));
-                }
-
-                $stats = $scan['stats'];
-                $skyhooks = $scan['skyhooks'];
-                $senderName = (string) ($scan['sender_name'] ?? ('Character #' . $senderId));
-
-                $reportId = $this->storage->createReport([
-                    'triggered_by_player_id' => $playerId,
-                    'triggered_by_name'      => $playerName,
-                    'report_type'            => 'ESI_TEMPERATE',
-                    'corporation_id'         => $scan['corporation_id'] ?? null,
-                    'sender_character_id'    => $senderId,
-                    'sender_character_name'  => $senderName,
-                    'pilot_recipients'       => '',
-                    'resolved_recipients'    => [],
-                    'total_skyhooks'         => $stats['total'],
-                    'vulnerable_count'       => $stats['vulnerable'],
-                    'anarchy_count'          => $stats['anarchy'],
-                    'theft_count'            => $stats['theft'],
-                    'mail_dispatched'        => false,
-                    'mail_status'            => 'NOT_DISPATCHED',
-                    'mail_response'          => null,
-                    'diagnostics'            => $scan['diagnostics'] ?? [],
-                ], $skyhooks);
-
-                $this->storage->setScanJobStatus([
-                    'running'     => false,
-                    'finished_at' => gmdate('Y-m-d H:i:s'),
-                    'report_id'   => $reportId,
-                    'error'       => null,
-                ]);
-                $output->writeLine("UI scan #{$reportId} complete.");
-            } catch (\Throwable $e) {
-                $this->storage->setScanJobStatus([
-                    'running'     => false,
-                    'finished_at' => gmdate('Y-m-d H:i:s'),
-                    'report_id'   => null,
-                    'error'       => $e->getMessage(),
-                ]);
-                $output->writeLine('UI scan failed: ' . $e->getMessage());
-            }
-            return;
-        }
-
-        $output->writeLine("Unknown subcommand '{$subcommand}'. Supported: scan, scan-once, import-baselines");
+        return [
+            'report_id'   => $reportId,
+            'total'       => (int) $stats['total'],
+            'anarchy'     => (int) $stats['anarchy'],
+            'vulnerable'  => (int) $stats['vulnerable'],
+            'mail_status' => $mailStatus,
+        ];
     }
 
     /**
@@ -352,13 +559,7 @@ class Plugin implements GeneralInterface
         $latestStats = null;
         $latestPreview = '';
         if ($latestReport) {
-            $latestStats = [
-                'total'      => $latestReport['total_skyhooks'],
-                'anarchy'    => $latestReport['anarchy_count'],
-                'vulnerable' => $latestReport['vulnerable_count'],
-                'optimal'    => max(0, $latestReport['total_skyhooks'] - $latestReport['vulnerable_count']),
-                'theft'      => $latestReport['theft_count'],
-            ];
+            $latestStats = $this->buildStatsFromReport($latestReport);
             $latestPreview = $this->mailService->formatEarlyWarningMailBody(
                 $latestReport['skyhooks'],
                 $latestStats,
@@ -376,7 +577,7 @@ class Plugin implements GeneralInterface
                 'mainId'     => $coreAccount->main?->id,
             ],
             'csrfToken'    => $this->generateCsrfToken($coreAccount->playerId),
-            'eveLoginName' => (string) ($this->pluginConfig['eve_login_name'] ?? 'anartel.director'),
+            'eveLoginName' => $this->resolveConfigValue('eve_login_name', '', 'anartel.director'),
             'settings'     => $settings,
             'directors'    => $directors,
             'mailingLists' => $mailingLists,
@@ -386,22 +587,22 @@ class Plugin implements GeneralInterface
             'latestStats'  => $latestStats,
             'mailPreview'  => $latestPreview,
             'history'      => $history,
+            'scanStatus'   => $this->storage->getLatestScanJobStatus(),
         ]);
     }
 
     /**
+     * Enqueue a DB-backed scan job and return immediately without blocking HTTP workers.
+     *
      * @param array<string, mixed> $query
      */
     private function handleScan(ResponseInterface $response, CoreAccount $coreAccount, array $query): ResponseInterface
     {
-        @set_time_limit(120);
-
         $senderId = (int) ($query['sender_id'] ?? 0);
         if ($senderId <= 0) {
             return $this->jsonResponse($response, ['success' => false, 'error' => 'Select a valid Director character.'], 400);
         }
 
-        // Confirm selected character is actually an authorized Director login character
         $allowedDirectors = array_column($this->monitor->getDirectorCharacters(), 'id');
         if (!in_array($senderId, $allowedDirectors, true)) {
             return $this->jsonResponse($response, ['success' => false, 'error' => 'Selected character is not authorized under the Director EVE login.'], 403);
@@ -411,97 +612,30 @@ class Plugin implements GeneralInterface
             ? (int) $query['expected_workforce']
             : null;
 
-        // Spawn background CLI scan so Cloudflare's 100s HTTP 524 proxy timeout never interrupts large scans
-        $phpCli = is_executable('/usr/local/bin/php')
-            ? '/usr/local/bin/php'
-            : (is_executable('/usr/bin/php') ? '/usr/bin/php' : null);
-        $consolePath = '/var/www/backend/bin/console';
-
-        if ($phpCli !== null && is_file($consolePath) && function_exists('exec')) {
-            $currentJob = $this->storage->getScanJobStatus();
-            $startedTs = !empty($currentJob['started_at']) ? strtotime((string) $currentJob['started_at'] . ' UTC') : 0;
-            if (!empty($currentJob['running']) && $startedTs > (time() - 180)) {
-                return $this->jsonResponse($response, [
-                    'success' => true,
-                    'async'   => true,
-                    'status'  => $currentJob,
+        $created = false;
+        $jobStatus = $this->storage->enqueueScanJob($senderId, (int) $coreAccount->playerId, $expectedOverride, 600, $created);
+        if ($created) {
+            try {
+                $this->scanQueue->enqueueScan([
+                    'type'              => 'manual',
+                    'sender_id'         => $senderId,
+                    'player_id'         => (int) $coreAccount->playerId,
+                    'expected_override' => $expectedOverride,
+                    'job_id'            => (int) $jobStatus['id'],
                 ]);
+            } catch (\Throwable $e) {
+                $this->storage->failScanJob((int) $jobStatus['id'], 'Failed to queue scan: ' . $e->getMessage());
+                return $this->jsonResponse($response, [
+                    'success' => false,
+                    'error'   => 'Failed to enqueue background scan: ' . $e->getMessage(),
+                ], 500);
             }
-
-            $jobStatus = [
-                'running'    => true,
-                'started_at' => gmdate('Y-m-d H:i:s'),
-                'report_id'  => null,
-                'error'      => null,
-            ];
-            $this->storage->setScanJobStatus($jobStatus);
-
-            $cmd = escapeshellarg($phpCli)
-                . ' ' . escapeshellarg($consolePath)
-                . ' plugin ' . (int) $this->configuration->id
-                . ' scan-once'
-                . ' --sender ' . $senderId
-                . ' --player ' . (int) $coreAccount->playerId;
-            if ($expectedOverride !== null) {
-                $cmd .= ' --expected ' . $expectedOverride;
-            }
-            $cmd .= ' > /dev/null 2>&1 &';
-
-            @exec($cmd);
-
-            return $this->jsonResponse($response, [
-                'success' => true,
-                'async'   => true,
-                'status'  => $jobStatus,
-            ]);
         }
-
-        $scan = $this->monitor->scanTemperateSkyhooks($senderId, $expectedOverride);
-        if (empty($scan['success'])) {
-            return $this->jsonResponse($response, [
-                'success'     => false,
-                'error'       => $scan['error'] ?? 'ESI scan failed.',
-                'diagnostics' => $scan['diagnostics'] ?? [],
-            ], 500);
-        }
-
-        $stats = $scan['stats'];
-        $skyhooks = $scan['skyhooks'];
-        $senderName = (string) ($scan['sender_name'] ?? ('Character #' . $senderId));
-
-        $reportId = $this->storage->createReport([
-            'triggered_by_player_id' => $coreAccount->playerId,
-            'triggered_by_name'      => $coreAccount->main?->name ?? $coreAccount->playerName,
-            'report_type'            => 'ESI_TEMPERATE',
-            'corporation_id'         => $scan['corporation_id'] ?? null,
-            'sender_character_id'    => $senderId,
-            'sender_character_name'  => $senderName,
-            'pilot_recipients'       => '',
-            'resolved_recipients'    => [],
-            'total_skyhooks'         => $stats['total'],
-            'vulnerable_count'       => $stats['vulnerable'],
-            'anarchy_count'          => $stats['anarchy'],
-            'theft_count'            => $stats['theft'],
-            'mail_dispatched'        => false,
-            'mail_status'            => 'NOT_DISPATCHED',
-            'mail_response'          => null,
-            'diagnostics'            => $scan['diagnostics'] ?? [],
-        ], $skyhooks);
-
-        $report = $this->storage->getReportById($reportId);
-        $mailingLists = $this->mailService->getCharacterMailingLists($senderId);
-        $mailPreview = $this->mailService->formatEarlyWarningMailBody($skyhooks, $stats, $senderName, true);
 
         return $this->jsonResponse($response, [
-            'success'       => true,
-            'report'        => $report,
-            'stats'         => $stats,
-            'diagnostics'   => $scan['diagnostics'] ?? [],
-            'mailingLists'  => $mailingLists,
-            'mailPreview'   => $mailPreview,
-            'baselines'     => $this->storage->getBaselines(),
-            'baselineCount' => count($this->storage->getBaselines()),
-            'history'       => $this->storage->listRecentReports(25),
+            'success' => true,
+            'async'   => true,
+            'status'  => $jobStatus,
         ]);
     }
 
@@ -561,13 +695,7 @@ class Plugin implements GeneralInterface
             return $this->jsonResponse($response, ['success' => false, 'error' => $unresolvedMsg], 400);
         }
 
-        $stats = [
-            'total'      => $report['total_skyhooks'],
-            'anarchy'    => $report['anarchy_count'],
-            'vulnerable' => $report['vulnerable_count'],
-            'optimal'    => max(0, $report['total_skyhooks'] - $report['vulnerable_count']),
-            'theft'      => $report['theft_count'],
-        ];
+        $stats = $this->buildStatsFromReport($report);
 
         $senderName = (string) ($report['sender_character_name'] ?? ('Character #' . $senderId));
         $subject = $stats['anarchy'] > 0
@@ -623,8 +751,6 @@ class Plugin implements GeneralInterface
     }
 
     /**
-     * Import baselines from a base64-encoded JSON query param (for small exports) or server file path.
-     *
      * @param array<string, mixed> $query
      */
     private function handleImportBaselines(ResponseInterface $response, array $query): ResponseInterface
@@ -651,14 +777,55 @@ class Plugin implements GeneralInterface
         ]);
     }
 
+    /**
+     * @param array<string, mixed> $report
+     * @return array{total: int, anarchy: int, vulnerable: int, optimal: int, theft: int}
+     */
+    private function buildStatsFromReport(array $report): array
+    {
+        $skyhooks = $report['skyhooks'] ?? [];
+        if (is_array($skyhooks) && !empty($skyhooks)) {
+            $optimal = count(array_filter(
+                $skyhooks,
+                static fn(array $s): bool => empty($s['is_anarchy']) && empty($s['is_vulnerable'])
+            ));
+        } else {
+            $optimal = max(0, (int) ($report['total_skyhooks'] ?? 0) - (int) ($report['vulnerable_count'] ?? 0));
+        }
+
+        return [
+            'total'      => (int) ($report['total_skyhooks'] ?? 0),
+            'anarchy'    => (int) ($report['anarchy_count'] ?? 0),
+            'vulnerable' => (int) ($report['vulnerable_count'] ?? 0),
+            'optimal'    => $optimal,
+            'theft'      => (int) ($report['theft_count'] ?? 0),
+        ];
+    }
+
+    private function resolveConfigValue(string $configKey, string $envKey, string $default = ''): string
+    {
+        $cfgVal = trim((string) ($this->pluginConfig[$configKey] ?? ''));
+        if ($cfgVal !== '') {
+            return $cfgVal;
+        }
+        if ($envKey !== '') {
+            $envVal = getenv($envKey);
+            if (is_string($envVal) && trim($envVal) !== '') {
+                return trim($envVal);
+            }
+            if (isset($_ENV[$envKey]) && trim((string) $_ENV[$envKey]) !== '') {
+                return trim((string) $_ENV[$envKey]);
+            }
+        }
+        return $default;
+    }
+
     private function isAuthorized(?CoreAccount $coreAccount): bool
     {
         if (!$coreAccount) {
             return false;
         }
 
-        // When Required Groups are configured in Plugin Admin, Neucore's PluginController already
-        // verifies membership (and respects groupsDeactivated). If empty, restrict to admins only.
         if (!empty($this->configuration->requiredGroups)) {
             return true;
         }
