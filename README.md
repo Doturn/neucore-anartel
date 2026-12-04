@@ -78,14 +78,21 @@ See [SECURITY.md](SECURITY.md) for the complete IT review checklist. Key propert
 
 ## Installation (Neucore Docker)
 
-1. **Install Composer Dependencies & Mount Plugin in Neucore Docker:**
-   Install `enqueue/dbal` into the plugin directory (on the host or via a temporary `composer:2` container):
+1. **Clone the Plugin, Install Dependencies & Mount in Neucore Docker:**
+   Clone the repository into your Neucore plugins directory (assuming `/opt/neucore`):
+   ```bash
+   git clone https://github.com/Doturn/neucore-anartel.git /opt/neucore/plugins/anartel
+   ```
+   Install `enqueue/dbal` and `doctrine/dbal` into the plugin directory:
    ```bash
    docker run --rm -v /opt/neucore/plugins/anartel:/app -w /app composer:2 install --no-dev --optimize-autoloader
    ```
-   Mount the plugin (and optional SQLite fallback directory) in Neucore's `compose.yaml`:
+   *(If upgrading an existing install: `git pull`, remove any old `composer.lock` if dependencies changed, and run `composer:2 update --no-dev --optimize-autoloader`.)*
+
+   Mount the plugin (and optional SQLite fallback directory) inside `neucore_app` in your `/opt/neucore/compose.yaml`:
    ```yaml
    volumes:
+     - ./logs:/var/www/backend/var/logs
      - ./plugins:/var/www/plugins
      - ./plugins/anartel/frontend:/var/www/web/plugin/anartel
      # Only needed if using SQLite fallback instead of MariaDB/MySQL:
@@ -114,25 +121,42 @@ See [SECURITY.md](SECURITY.md) for the complete IT review checklist. Key propert
    - Note the Plugin ID from the URL (`#PluginAdmin/<ID>`).
 
 5. **Persistent Background Worker (`worker`) + 3x Daily Scan Trigger (`scan`):**
-   Run the persistent queue worker as `www-data` via either a dedicated Docker Compose service or Supervisor (it polls `anartel_scans` every 5 seconds and handles `SIGTERM`/`SIGINT` cleanly):
+   Run **1 worker replica** as `www-data` (`33:33`) via either a dedicated Docker Compose sidecar service (recommended) or host Supervisor:
 
-   **Option A — Docker Compose Worker Service (`compose.yaml`):**
+   **Option A — Docker Compose Sidecar Service (`/opt/neucore/compose.yaml`, Recommended):**
+   *(Match `neucore_db`, `neucore_memcached`, and `neucore_net` to your Compose service/network names.)*
    ```yaml
    services:
      anartel_worker:
        image: tkhamez/neucore:latest
+       container_name: anartel_worker
        user: "33:33" # www-data
        restart: unless-stopped
        stop_signal: SIGTERM
+       working_dir: /var/www/backend
        command: php /var/www/backend/bin/console plugin <PLUGIN_ID> worker
-       env_file:
-         - .env
+       depends_on:
+         neucore_db:
+           condition: service_healthy
+         neucore_memcached:
+           condition: service_started
+       env_file: .env
        volumes:
+         - ./logs:/var/www/backend/var/logs
          - ./plugins:/var/www/plugins
          - ./anartel-data:/var/www/anartel-data
-       depends_on:
-         - neucore_db
-         - memcached
+       networks:
+         - neucore_net
+       logging:
+         driver: json-file
+         options:
+           max-size: "10m"
+           max-file: "3"
+   ```
+   Start the Compose stack (including the new worker):
+   ```bash
+   cd /opt/neucore
+   docker compose up -d
    ```
 
    **Option B — Host Supervisor (`/etc/supervisor/conf.d/anartel-worker.conf`):**
@@ -147,11 +171,18 @@ See [SECURITY.md](SECURITY.md) for the complete IT review checklist. Key propert
    stdout_logfile=/var/log/anartel-worker.out.log
    ```
 
-   Keep the **3x daily cron** as a lightweight enqueue trigger onto `anartel_scans`:
+   Add the **3x daily cron** as a lightweight enqueue trigger onto `anartel_scans` (remove any older `process-queue` cron entry if upgrading):
    ```cron
    # 3x daily automated Temperate Skyhook scan trigger (02:00, 10:00, 18:00 EVE)
    0 2,10,18 * * * /usr/bin/flock -n /tmp/anartel-scan.lock docker exec -u www-data neucore_app /var/www/backend/bin/console plugin <PLUGIN_ID> scan >/dev/null 2>&1
    ```
+
+6. **Verify Installation:**
+   ```bash
+   docker compose -f /opt/neucore/compose.yaml ps
+   docker compose -f /opt/neucore/compose.yaml logs --tail=20 anartel_worker
+   ```
+   Confirm `anartel_worker` is **Up** and logs `AnarTEL worker listening on queue "anartel_scans"...`, then open **AnarTEL** in Neucore and click **Run ESI Temperate Scan** to verify end-to-end execution.
 
 ---
 
@@ -178,7 +209,8 @@ docker exec -u www-data neucore_app /var/www/backend/bin/console plugin <PLUGIN_
 Editable in **Administration → Plugins → AnarTEL → Configuration Data** (falls back to `ANARTEL_DB_DSN`, `ANARTEL_DB_USER`, `ANARTEL_DB_PASSWORD`, `ANARTEL_DB_PATH` environment variables when left empty):
 
 ```yaml
-db_dsn: "mysql:host=anartel_db;port=3306;dbname=anartel;charset=utf8mb4"
+# Replace neucore_db if your isolated anartel database runs on a separate host/container
+db_dsn: "mysql:host=neucore_db;port=3306;dbname=anartel;charset=utf8mb4"
 db_user: "anartel"
 db_password: "STRONG_PASSWORD"
 db_path: /var/www/anartel-data/anartel.sqlite
